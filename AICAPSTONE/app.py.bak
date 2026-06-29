@@ -1,0 +1,1214 @@
+import json
+import re
+import os
+import time
+from datetime import date, datetime, timedelta, timezone
+from dataclasses import dataclass
+from typing import Any, Dict, List, Literal, Optional, Tuple
+
+import streamlit as st
+
+try:
+    from dotenv import load_dotenv
+except Exception:  # pragma: no cover - best-effort import
+    load_dotenv = None
+
+try:
+    from openai import OpenAI
+except Exception:  # pragma: no cover - best-effort import
+    OpenAI = None
+
+try:
+    from streamlit_js_eval import get_geolocation, streamlit_js_eval
+except Exception:  # pragma: no cover - best-effort import
+    get_geolocation = None
+    streamlit_js_eval = None
+
+try:
+    from dateparser.search import search_dates
+except Exception:  # pragma: no cover - best-effort import
+    search_dates = None
+
+if load_dotenv is not None:
+    load_dotenv()
+
+# #region agent log
+_DEBUG_LOG_PATH = os.path.join(os.path.dirname(__file__), ".debug.log")
+
+
+def _dbg_log(*, runId: str, hypothesisId: str, location: str, message: str, data: dict) -> None:
+    try:
+        payload = {
+            "sessionId": "05470d",
+            "runId": runId,
+            "hypothesisId": hypothesisId,
+            "location": location,
+            "message": message,
+            "data": data,
+            "timestamp": int(__import__("time").time() * 1000),
+        }
+        with open(_DEBUG_LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+# #endregion agent log
+
+
+TripKey = Literal["destination", "transportation", "accommodation", "sightseeing"]
+
+
+@dataclass
+class TripItem:
+    label: str
+    placeholder: str
+    example: str
+
+
+TRIP_ITEMS: Dict[TripKey, TripItem] = {
+    "destination": TripItem(
+        label="Destination",
+        placeholder="e.g., Tokyo (7 days) / Paris / Goa",
+        example="Tokyo (7 days)",
+    ),
+    "transportation": TripItem(
+        label="Transportation",
+        placeholder="e.g., Flights + local metro / Train / Car rental",
+        example="Flights (DEL→NRT) + Tokyo Metro",
+    ),
+    "accommodation": TripItem(
+        label="Accommodation",
+        placeholder="e.g., 3-star hotel in Shinjuku / Airbnb / Resort",
+        example="3-star hotel in Shinjuku",
+    ),
+    "sightseeing": TripItem(
+        label="Sightseeing",
+        placeholder="e.g., Asakusa, Shibuya, Nikko (comma-separated)",
+        example="Asakusa, Shibuya, Nikko",
+    ),
+}
+
+from services.location import reverse_geocode_osm, ttl_ok as ttl_ok_location  # noqa: E402
+from services.pdf import build_itinerary_pdf  # noqa: E402
+from services.weather import (
+    fetch_forecast_open_meteo,
+    geocode_open_meteo,
+    summarize_forecast,
+    ttl_ok as ttl_ok_weather,
+)  # noqa: E402
+from services.flights import (
+    search_flights,
+    summarize_flights,
+    format_flight_offers,
+    search_flights_with_price,
+    format_fare_results,
+)  # noqa: E402
+
+
+DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
+
+
+def _get_openai_client() -> Optional[Any]:
+    api_key = os.getenv("OPENAI_API_KEY", "").strip()
+    # #region agent log
+    _dbg_log(
+        runId="pre-fix",
+        hypothesisId="H1",
+        location="app.py:_get_openai_client",
+        message="OpenAI client requested",
+        data={"has_key": bool(api_key), "key_len": len(api_key), "openai_imported": OpenAI is not None},
+    )
+    # #endregion agent log
+    if not api_key or OpenAI is None:
+        return None
+    return OpenAI(api_key=api_key)
+
+
+def _extract_json_object(text: str) -> Optional[dict]:
+    """
+    Best-effort parser:
+    - removes ```json fences if present
+    - extracts the first {...} block and parses it as JSON
+    """
+    if not text or not text.strip():
+        return None
+
+    cleaned = text.strip()
+    cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.I)
+    cleaned = re.sub(r"\s*```$", "", cleaned)
+
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start == -1 or end == -1 or end <= start:
+        return None
+
+    maybe_json = cleaned[start : end + 1]
+    try:
+        return json.loads(maybe_json)
+    except Exception:
+        return None
+
+
+def _parse_llm_response(content: str) -> Tuple[str, Dict[TripKey, dict]]:
+    """
+    Expected model output (strict JSON):
+    {
+      "reply": "...",
+      "trip_updates": {
+        "destination": {"value": "...", "locked": true/false},
+        ...
+      }
+    }
+    """
+    parsed = _extract_json_object(content)
+    # #region agent log
+    _dbg_log(
+        runId="pre-fix",
+        hypothesisId="H3",
+        location="app.py:_parse_llm_response",
+        message="Parse LLM response",
+        data={"content_len": len(content or ""), "parsed_ok": bool(parsed), "content_head": (content or "")[:120]},
+    )
+    # #endregion agent log
+    if not parsed or not isinstance(parsed, dict):
+        # Fallback: still show something in chat.
+        return content.strip(), {}
+
+    reply = str(parsed.get("reply", "")).strip()
+    trip_updates_raw = parsed.get("trip_updates", {}) or {}
+    trip_updates: Dict[TripKey, dict] = {}
+
+    if isinstance(trip_updates_raw, dict):
+        for k in TRIP_ITEMS.keys():
+            item = trip_updates_raw.get(k) or {}
+            if not isinstance(item, dict):
+                continue
+            value = str(item.get("value", "") or "").strip()
+            locked = bool(item.get("locked", False))
+            trip_updates[k] = {"value": value, "locked": locked}
+
+    # If the model returned empty reply but valid JSON, keep the whole content as a last resort.
+    if not reply:
+        reply = content.strip()
+
+    return reply, trip_updates
+
+
+_TOOL_DEFINITIONS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "search_flights",
+            "description": (
+                "Search for real flights between two airports. "
+                "Returns airline, flight number, departure/arrival times, terminals, gates, and status. "
+                "Use this whenever the user asks about flights or travel options between cities. "
+                "IMPORTANT: origin_city and destination_city MUST be 3-letter IATA airport codes. "
+                "Common codes: DEL=Delhi, BOM=Mumbai, BLR=Bangalore, MAA=Chennai, CCU=Kolkata, "
+                "NRT=Tokyo, HND=Tokyo-Haneda, SIN=Singapore, DXB=Dubai, LHR=London, CDG=Paris, "
+                "JFK=New York, LAX=Los Angeles, SYD=Sydney, HKG=Hong Kong, ICN=Seoul, BKK=Bangkok."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "origin_city": {
+                        "type": "string",
+                        "description": "Departure airport IATA code — exactly 3 uppercase letters, e.g. 'DEL' for Delhi, 'JFK' for New York, 'SIN' for Singapore",
+                    },
+                    "destination_city": {
+                        "type": "string",
+                        "description": "Arrival airport IATA code — exactly 3 uppercase letters, e.g. 'NRT' for Tokyo, 'CDG' for Paris, 'DXB' for Dubai",
+                    },
+                    "departure_date": {
+                        "type": "string",
+                        "description": "Departure date in YYYY-MM-DD format",
+                    },
+                    "return_date": {
+                        "type": "string",
+                        "description": "Optional return date in YYYY-MM-DD format for round trips",
+                    },
+                    "adults": {
+                        "type": "integer",
+                        "description": "Number of adult passengers (default 1)",
+                        "default": 1,
+                    },
+                },
+                "required": ["origin_city", "destination_city", "departure_date"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": (
+                "Get the weather forecast for a destination city for the next few days. "
+                "Use this when the user asks about weather or when recommending what to pack."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "city": {
+                        "type": "string",
+                        "description": "City name to get weather for, e.g. 'Tokyo' or 'Paris'",
+                    },
+                },
+                "required": ["city"],
+            },
+        },
+    },
+]
+
+
+def _execute_tool_call(name: str, arguments: dict) -> str:
+    """Execute a tool call and return the result as a string."""
+    if name == "search_flights":
+        dep_iata = arguments.get("origin_city", "").strip().upper()
+        arr_iata = arguments.get("destination_city", "").strip().upper()
+        dep_date = arguments.get("departure_date", "")
+        adults = max(1, int(arguments.get("adults", 1) or 1))
+
+        if not re.match(r"^[A-Z]{3}$", dep_iata):
+            return json.dumps({"error": f"'{dep_iata}' is not a valid IATA code, e.g. 'DEL' for Delhi."})
+        if not re.match(r"^[A-Z]{3}$", arr_iata):
+            return json.dumps({"error": f"'{arr_iata}' is not a valid IATA code, e.g. 'NRT' for Tokyo."})
+
+        # Prefer Flight Fare Search (RapidAPI) — returns real prices and future-date results.
+        rapidapi_key = os.getenv("RAPIDAPI_API_KEY", "").strip()
+        if rapidapi_key:
+            raw = search_flights_with_price(dep_iata=dep_iata, arr_iata=arr_iata, flight_date=dep_date, adults=adults)
+            results = format_fare_results(raw)
+            if results:
+                return json.dumps({
+                    "origin": dep_iata, "destination": arr_iata, "date": dep_date,
+                    "flights": results,
+                })
+
+        # Fallback: AviationStack (no prices, no date filter on free tier).
+        aviationstack_key = os.getenv("AVIATIONSTACK_API_KEY", "").strip()
+        if not aviationstack_key:
+            return json.dumps({"error": "No flight API key configured. Add RAPIDAPI_API_KEY or AVIATIONSTACK_API_KEY to .env."})
+
+        raw = search_flights(dep_iata=dep_iata, arr_iata=arr_iata, flight_date=dep_date, limit=10)
+        results = format_flight_offers(raw)
+        if not results:
+            return json.dumps({"origin": dep_iata, "destination": arr_iata, "date": dep_date, "flights": [], "message": "No flights found for this route."})
+
+        return json.dumps({
+            "origin": dep_iata, "destination": arr_iata, "date": dep_date,
+            "note": "Prices not available via this data source — these are live scheduled flights.",
+            "flights": results,
+        })
+
+    elif name == "get_weather":
+        city = arguments.get("city", "")
+        place = geocode_open_meteo(city, count=1)
+        if not place:
+            return json.dumps({"error": f"Could not find location '{city}'"})
+
+        uc = st.session_state.user_context
+        forecast = fetch_forecast_open_meteo(place.lat, place.lon, timezone=uc.get("timezone") or "auto")
+        if not forecast:
+            return json.dumps({"error": "Could not fetch weather data"})
+
+        summary = summarize_forecast(forecast, days=5)
+        return json.dumps({"city": place.name, "country": place.country, "forecast": summary})
+
+    return json.dumps({"error": f"Unknown tool '{name}'"})
+
+
+def _call_llm(messages: List[dict], trip_state: dict, stream_placeholder: Optional[Any] = None) -> Tuple[str, Dict[TripKey, dict]]:
+    """
+    Calls the LLM with tool-calling support and returns:
+      (reply_text, trip_updates)
+    """
+    client = _get_openai_client()
+    if client is None:
+        raise RuntimeError("Missing OPENAI_API_KEY or openai dependency not installed.")
+
+    model = os.getenv("OPENAI_MODEL", DEFAULT_OPENAI_MODEL).strip()
+    # #region agent log
+    _dbg_log(
+        runId="pre-fix",
+        hypothesisId="H2",
+        location="app.py:_call_llm",
+        message="Calling OpenAI chat.completions",
+        data={"model": model, "messages_sent": min(len(messages), 12)},
+    )
+    # #endregion agent log
+
+    user_context = st.session_state.get("user_context") or {}
+    current_state = json.dumps(trip_state, ensure_ascii=False)
+    current_context = json.dumps(user_context, ensure_ascii=False)
+    system_prompt = f"""
+You are a travel recommender and behave like a real human travel agent.
+You will receive a chat history, a current trip state (draft/locked), and user context (location/date/weather/flights).
+
+Your job:
+1) Write a natural, helpful travel-agent reply.
+2) Propose alternatives when helpful, and ask short clarifying questions only when needed.
+3) Decide which trip fields the user has explicitly confirmed or corrected in the latest user message.
+4) Offer alternatives to the user if they see
+
+TOOLS:
+You have access to real tools. USE THEM proactively:
+- **search_flights**: Search for real flight offers. Use this whenever discussing flights, prices, or travel between cities. Always call this when you know origin, destination, and approximate dates.
+- **get_weather**: Get real weather forecasts for a city. Use this when recommending a destination or discussing what to pack.
+
+Always call search_flights before discussing specific flight options. When results include price_display, use those exact prices to recommend the best value options (e.g. cheapest, best stop ratio, fastest). Highlight the top 2-3 recommendations with reasons.
+
+Important locking rules:
+- Only set trip_updates[field].locked=true when the user has clearly confirmed or changed that field.
+- If the user asks for alternatives but does not select one, keep locked=false for those fields.
+- If the user changes their mind later, overwrite the previous locked value and set locked=true for the new value.
+- If a field is still ambiguous, set locked=false (but you may still provide a best-effort draft value).
+
+Context usage rules:
+- Use user_context.current_location as the default origin city/region if present.
+- Use user_context.now_iso as today's reference date.
+- If user_context.context_granted is true, the user has already shared their location and time. Do NOT ask "where are you?", "what city are you in?", or "what is today's date?" — use the values from user_context directly.
+
+Output format (STRICT JSON only; no markdown; no extra keys):
+{{{{
+  "reply": "string",
+  "trip_updates": {{{{
+    "destination": {{{{"value":"string","locked":true/false}}}},
+    "transportation": {{{{"value":"string","locked":true/false}}}},
+    "accommodation": {{{{"value":"string","locked":true/false}}}},
+    "sightseeing": {{{{"value":"string","locked":true/false}}}}
+  }}}}
+}}}}
+
+Current trip_state JSON:
+{current_state}
+
+Current user_context JSON:
+{current_context}
+""".strip()
+
+    backend_messages = [{"role": "system", "content": system_prompt}]
+    # Keep context small for speed/cost.
+    for m in messages[-12:]:
+        role = m.get("role")
+        if role in ("user", "assistant"):
+            backend_messages.append({"role": role, "content": m.get("content", "")})
+
+    response_format = {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "travel_agent_reply",
+            "schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "reply": {"type": "string"},
+                    "trip_updates": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {
+                            "destination": {
+                                "type": "object",
+                                "additionalProperties": False,
+                                "properties": {"value": {"type": "string"}, "locked": {"type": "boolean"}},
+                                "required": ["value", "locked"],
+                            },
+                            "transportation": {
+                                "type": "object",
+                                "additionalProperties": False,
+                                "properties": {"value": {"type": "string"}, "locked": {"type": "boolean"}},
+                                "required": ["value", "locked"],
+                            },
+                            "accommodation": {
+                                "type": "object",
+                                "additionalProperties": False,
+                                "properties": {"value": {"type": "string"}, "locked": {"type": "boolean"}},
+                                "required": ["value", "locked"],
+                            },
+                            "sightseeing": {
+                                "type": "object",
+                                "additionalProperties": False,
+                                "properties": {"value": {"type": "string"}, "locked": {"type": "boolean"}},
+                                "required": ["value", "locked"],
+                            },
+                        },
+                        "required": ["destination", "transportation", "accommodation", "sightseeing"],
+                    },
+                },
+                "required": ["reply", "trip_updates"],
+            },
+        },
+    }
+
+    # Phase 1: tool rounds — let the model call tools and feed results back.
+    # Stop early if the model decides not to call any more tools.
+    max_tool_rounds = 3
+    for _round in range(max_tool_rounds):
+        resp = client.chat.completions.create(
+            model=model,
+            messages=backend_messages,
+            tools=_TOOL_DEFINITIONS,
+            temperature=0.7,
+            max_tokens=900,
+        )
+        msg = resp.choices[0].message
+
+        if not msg.tool_calls:
+            # Model chose to respond without calling a tool — move on to Phase 2.
+            break
+
+        backend_messages.append(msg)
+        for tc in msg.tool_calls:
+            try:
+                args = json.loads(tc.function.arguments)
+            except Exception:
+                args = {}
+            try:
+                result = _execute_tool_call(tc.function.name, args)
+            except Exception as e:
+                result = json.dumps({"error": str(e)})
+            backend_messages.append({
+                "role": "tool",
+                "tool_call_id": tc.id,
+                "content": result,
+            })
+
+    # Phase 2: final structured call — always enforce response_format so we get valid JSON.
+    # OpenAI does not allow tools + response_format in the same call, hence the separation.
+    resp_stream = client.chat.completions.create(
+        model=model,
+        messages=backend_messages,
+        response_format=response_format,
+        temperature=0.7,
+        max_tokens=900,
+        stream=True,
+    )
+
+    full_chunks: List[str] = []
+    displayed = ""
+    buf = ""
+    state = 0  # 0=seeking "reply" key, 1=inside reply value, 2=done
+
+    for chunk in resp_stream:
+        delta = (chunk.choices[0].delta.content or "") if chunk.choices else ""
+        full_chunks.append(delta)
+
+        if stream_placeholder is not None and state < 2:
+            buf += delta
+            if state == 0:
+                for marker in ('"reply":"', '"reply": "'):
+                    idx = buf.find(marker)
+                    if idx != -1:
+                        buf = buf[idx + len(marker):]
+                        state = 1
+                        break
+            if state == 1:
+                new_chars: List[str] = []
+                i = 0
+                while i < len(buf):
+                    c = buf[i]
+                    if c == "\\" and i + 1 < len(buf):
+                        esc = {"n": "\n", "t": "\t", '"': '"', "\\": "\\", "r": "\r", "/": "/"}
+                        new_chars.append(esc.get(buf[i + 1], buf[i + 1]))
+                        i += 2
+                    elif c == '"':
+                        state = 2
+                        buf = buf[i + 1:]
+                        break
+                    else:
+                        new_chars.append(c)
+                        i += 1
+                if state < 2:
+                    buf = ""
+                if new_chars:
+                    displayed += "".join(new_chars)
+                    stream_placeholder.markdown(displayed + " ▌")
+
+    if stream_placeholder is not None and displayed:
+        stream_placeholder.markdown(displayed)
+
+    content = "".join(full_chunks)
+    reply, trip_updates = _parse_llm_response(content)
+    return reply, trip_updates
+
+
+def _init_state() -> None:
+    if "messages" not in st.session_state:
+        st.session_state.messages = [
+            {
+                "role": "assistant",
+                "content": "Hi! Tell me what kind of trip you want, and we’ll capture details step by step.",
+            }
+        ]
+
+    if "trip_state" not in st.session_state:
+        st.session_state.trip_state = {
+            # Draft is extracted from conversation; locked becomes true only when backend/bot confirms.
+            "destination": {"draft": "", "locked": False},
+            "transportation": {"draft": "", "locked": False},
+            "accommodation": {"draft": "", "locked": False},
+            "sightseeing": {"draft": "", "locked": False},
+        }
+
+    if "user_context" not in st.session_state:
+        st.session_state.user_context = {
+            "now_iso": None,
+            "timezone": None,
+            "context_granted": False,
+            "current_location": None,  # {lat, lon, accuracy_m, city, country, source}
+            "destination_place": None,  # {name, lat, lon, country}
+            "weather_summary": None,
+            "weather_last_ts": None,
+            "flight_summary": None,
+            "flight_last_ts": None,
+            "trip_dates": None,  # {departure_date, return_date}
+        }
+
+
+def _update_now_context() -> None:
+    st.session_state.user_context["now_iso"] = datetime.now(timezone.utc).isoformat()
+    if streamlit_js_eval is not None and not st.session_state.user_context.get("timezone"):
+        tz = streamlit_js_eval(
+            js_expressions="Intl.DateTimeFormat().resolvedOptions().timeZone",
+            key="tz_eval",
+            want_output=True,
+        )
+        if isinstance(tz, str) and tz.strip():
+            st.session_state.user_context["timezone"] = tz.strip()
+
+
+_MONTH_NAMES: Dict[str, int] = {
+    "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3,
+    "apr": 4, "april": 4, "may": 5, "jun": 6, "june": 6, "jul": 7, "july": 7,
+    "aug": 8, "august": 8, "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10, "nov": 11, "november": 11, "dec": 12, "december": 12,
+}
+_WEEKDAY_NAMES: Dict[str, int] = {
+    "monday": 0, "tuesday": 1, "wednesday": 2, "thursday": 3,
+    "friday": 4, "saturday": 5, "sunday": 6,
+}
+_MONTH_RE = r"Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?"
+
+
+def _resolve_ymd(day: int, month: int, year: Optional[int]) -> Optional[str]:
+    today = date.today()
+    y = year or today.year
+    try:
+        d = date(y, month, day)
+    except ValueError:
+        return None
+    if d < today and year is None:
+        try:
+            d = date(y + 1, month, day)
+        except ValueError:
+            return None
+    return d.isoformat()
+
+
+def _regex_parse_dates(text: str) -> List[str]:
+    today = date.today()
+    hits: List[Tuple[int, str]] = []
+
+    # ISO: 2025-06-15
+    for m in re.finditer(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b", text):
+        iso = _resolve_ymd(int(m.group(3)), int(m.group(2)), int(m.group(1)))
+        if iso:
+            hits.append((m.start(), iso))
+
+    # "June 15", "June 15th", "June 15, 2025"
+    for m in re.finditer(rf"\b({_MONTH_RE})\s+(\d{{1,2}})(?:st|nd|rd|th)?(?:,?\s*(\d{{4}}))?\b", text, re.I):
+        month = _MONTH_NAMES.get(m.group(1).lower()[:3])
+        if not month:
+            continue
+        iso = _resolve_ymd(int(m.group(2)), month, int(m.group(3)) if m.group(3) else None)
+        if iso:
+            hits.append((m.start(), iso))
+
+    # "15 June", "15th June 2025"
+    for m in re.finditer(rf"\b(\d{{1,2}})(?:st|nd|rd|th)?\s+({_MONTH_RE})(?:,?\s*(\d{{4}}))?\b", text, re.I):
+        month = _MONTH_NAMES.get(m.group(2).lower()[:3])
+        if not month:
+            continue
+        iso = _resolve_ymd(int(m.group(1)), month, int(m.group(3)) if m.group(3) else None)
+        if iso:
+            hits.append((m.start(), iso))
+
+    # "next Friday"
+    for m in re.finditer(r"\bnext\s+(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)\b", text, re.I):
+        target = _WEEKDAY_NAMES[m.group(1).lower()]
+        days_ahead = (target - today.weekday()) % 7 or 7
+        hits.append((m.start(), (today + timedelta(days=days_ahead)).isoformat()))
+
+    hits.sort(key=lambda x: x[0])
+    seen: List[str] = []
+    for _, iso in hits:
+        if iso not in seen:
+            seen.append(iso)
+    return seen
+
+
+def _maybe_parse_dates_from_text(text: str) -> None:
+    if not text:
+        return
+
+    # Regex-first: reliable for ISO, written-month, and "next <weekday>" patterns.
+    dates = _regex_parse_dates(text)
+
+    # Fallback to dateparser for anything the regex missed (e.g. "this weekend").
+    if not dates and search_dates is not None:
+        found = search_dates(text, settings={"RETURN_AS_TIMEZONE_AWARE": False, "PREFER_DATES_FROM": "future"})
+        if found:
+            dates = [dt.date().isoformat() for _, dt in found[:2]]
+
+    if not dates:
+        return
+    st.session_state.user_context["trip_dates"] = {
+        "departure_date": dates[0],
+        "return_date": dates[1] if len(dates) > 1 else None,
+    }
+
+
+def _capture_geolocation_ui() -> None:
+    """
+    Permission-based browser geolocation (best effort).
+    Stores coords and reverse-geocoded city/country in session_state.user_context.
+    """
+    uc = st.session_state.user_context
+    st.markdown("### Your context")
+    if uc.get("current_location"):
+        loc = uc["current_location"]
+        st.caption(f"Location: {loc.get('city') or 'Unknown city'} ({loc.get('country') or ''})")
+    else:
+        st.caption("Location: not set")
+
+    if get_geolocation is None:
+        st.info("Geolocation component not available. Install dependencies and restart.")
+        return
+
+    # get_geolocation() is async: the browser responds on a future render.
+    # Keep the component alive across renders until coords arrive.
+    if st.session_state.get("_geo_pending"):
+        geo = get_geolocation()
+        if isinstance(geo, dict) and geo.get("coords"):
+            coords = geo["coords"]
+            lat = float(coords.get("latitude"))
+            lon = float(coords.get("longitude"))
+            acc = coords.get("accuracy")
+            city_info = None
+            try:
+                city_info = reverse_geocode_osm(lat, lon)
+            except Exception:
+                city_info = None
+            uc["current_location"] = {
+                "lat": lat,
+                "lon": lon,
+                "accuracy_m": acc,
+                "city": (city_info or {}).get("city"),
+                "country": (city_info or {}).get("country"),
+                "source": "browser_gps",
+            }
+            uc["context_granted"] = True
+            st.session_state._geo_pending = False
+            st.rerun()
+            return
+        elif isinstance(geo, dict) and geo.get("error"):
+            st.warning(f"Geolocation error: {geo['error']}")
+            st.session_state._geo_pending = False
+            return
+        else:
+            st.info("Waiting for location from browser…")
+
+    if st.button("📍 Share my location & time", use_container_width=True):
+        st.session_state._geo_pending = True
+        st.rerun()
+
+
+def _maybe_refresh_weather() -> None:
+    """
+    If destination is known, fetch weather and cache a compact summary.
+    Cache is invalidated when the destination text changes OR after 1 hour.
+    """
+    uc = st.session_state.user_context
+    dest = (st.session_state.trip_state.get("destination", {}) or {}).get("draft", "").strip()
+    if not dest:
+        return
+
+    dest_changed = uc.get("weather_dest") != dest
+    if not dest_changed and ttl_ok_weather(uc.get("weather_last_ts"), 3600) and uc.get("weather_summary"):
+        return
+
+    place = geocode_open_meteo(dest, count=1)
+    if not place:
+        return
+
+    forecast = fetch_forecast_open_meteo(place.lat, place.lon, timezone=uc.get("timezone") or "auto")
+    if not forecast:
+        return
+
+    summary = summarize_forecast(forecast, days=3)
+    if not summary:
+        return
+
+    uc["destination_place"] = {"name": place.name, "lat": place.lat, "lon": place.lon, "country": place.country}
+    uc["weather_summary"] = f"{place.name}: {summary}"
+    uc["weather_last_ts"] = time.time()
+    uc["weather_dest"] = dest
+
+
+def _maybe_refresh_flights() -> None:
+    # Flight search requires IATA codes for both origin and destination.
+    # These aren't reliably derivable from trip_state city names, so flight
+    # data is fetched on-demand by the LLM via the search_flights tool instead.
+    pass
+
+def _progress(trip_state: dict) -> Tuple[int, int]:
+    total = len(TRIP_ITEMS)
+    done = sum(
+        1
+        for k in TRIP_ITEMS.keys()
+        if bool(trip_state[k].get("locked")) and bool(trip_state[k].get("draft", "").strip())
+    )
+    return done, total
+
+
+def _draft_progress(trip_state: dict) -> Tuple[int, int]:
+    total = len(TRIP_ITEMS)
+    done = sum(1 for k in TRIP_ITEMS.keys() if bool(trip_state[k].get("draft", "").strip()))
+    return done, total
+
+
+def _next_missing_key(trip_state: dict) -> Optional[TripKey]:
+    for k in TRIP_ITEMS.keys():
+        # During UI prototype: advance based on "draft" only.
+        if not bool(trip_state[k].get("draft", "").strip()):
+            return k
+    return None
+
+
+def _assistant_reply(trip_state: dict) -> str:
+    missing = _next_missing_key(trip_state)
+    if missing is None:
+        locked_done, total = _progress(trip_state)
+        if locked_done == 0:
+            return (
+                "Nice—I've captured the core draft for your trip.\n\n"
+                "If you want, share your budget, travel dates, and pace (relaxed vs packed) and I’ll refine it."
+            )
+        return (
+            "Nice—looks like we’ve locked in the core plan.\n\n"
+            "If you want, share your budget, travel dates, and pace (relaxed vs packed) and I’ll refine it."
+        )
+
+    item = TRIP_ITEMS[missing]
+    if missing == "destination":
+        return "Where do you want to go (and roughly for how many days)?"
+    if missing == "transportation":
+        return "How do you want to get there and get around (flight/train/drive + local transport)?"
+    if missing == "accommodation":
+        return "What kind of stay do you prefer (hotel/Airbnb), and what area or vibe?"
+    if missing == "sightseeing":
+        return "What are your must-see places or interests (food, museums, beaches, hiking, nightlife)?"
+    return f"What should we decide for {item.label}?"
+
+
+def _extract_kv_updates(text: str) -> Dict[TripKey, str]:
+    """
+    Lightweight parsing to auto-fill status panel from chat text.
+    Supported patterns:
+      - destination: ...
+      - transport/transportation: ...
+      - accommodation/hotel/stay: ...
+      - sightseeing/places/things to do: ...
+    """
+    t = text.strip()
+    if not t:
+        return {}
+
+    patterns: List[Tuple[TripKey, re.Pattern[str]]] = [
+        ("destination", re.compile(r"\b(destination|dest)\s*:\s*(.+)$", re.I | re.M)),
+        ("transportation", re.compile(r"\b(transportation|transport|travel)\s*:\s*(.+)$", re.I | re.M)),
+        ("accommodation", re.compile(r"\b(accommodation|hotel|stay)\s*:\s*(.+)$", re.I | re.M)),
+        ("sightseeing", re.compile(r"\b(sightseeing|places|things\s*to\s*do)\s*:\s*(.+)$", re.I | re.M)),
+    ]
+
+    updates: Dict[TripKey, str] = {}
+    for key, pat in patterns:
+        m = pat.search(t)
+        if m:
+            updates[key] = m.group(2).strip()
+
+    return updates
+
+
+def _apply_updates(trip_state: dict, updates: Dict[TripKey, str]) -> List[str]:
+    changed: List[str] = []
+    for k, v in updates.items():
+        if v and v.strip():
+            prev = trip_state[k].get("draft", "")
+            trip_state[k]["draft"] = v.strip()
+            if prev.strip() != v.strip():
+                changed.append(k)
+    return changed
+
+
+def _apply_backend_lock(trip_state: dict, locked_payload: Dict[TripKey, dict]) -> None:
+    """
+    Apply backend model output to UI state.
+    Expected payload shape per item:
+      { "value": "<string>", "locked": true/false }
+    """
+    # #region agent log
+    try:
+        _dbg_log(
+            runId="pre-fix",
+            hypothesisId="H6",
+            location="app.py:_apply_backend_lock",
+            message="Applying backend trip_updates",
+            data={
+                "payload_type": type(locked_payload).__name__,
+                "payload_keys": list((locked_payload or {}).keys()) if isinstance(locked_payload, dict) else [],
+                "dest_payload": (locked_payload or {}).get("destination") if isinstance(locked_payload, dict) else None,
+            },
+        )
+    except Exception:
+        pass
+    # #endregion agent log
+
+    for k, payload in (locked_payload or {}).items():
+        if k not in trip_state:
+            continue
+        value = str((payload or {}).get("value", "") or "").strip()
+        locked = bool((payload or {}).get("locked", False))
+
+        if value:
+            trip_state[k]["draft"] = value
+        # locked can flip both directions if backend decides so.
+        trip_state[k]["locked"] = locked
+
+    # #region agent log
+    try:
+        _dbg_log(
+            runId="pre-fix",
+            hypothesisId="H6",
+            location="app.py:_apply_backend_lock",
+            message="Backend trip_updates applied",
+            data={
+                "destination": {
+                    "draft": (trip_state.get("destination", {}) or {}).get("draft", ""),
+                    "locked": bool((trip_state.get("destination", {}) or {}).get("locked", False)),
+                }
+            },
+        )
+    except Exception:
+        pass
+    # #endregion agent log
+
+
+def _render_chat(messages: List[dict]) -> None:
+    for msg in messages:
+        with st.chat_message(msg["role"]):
+            st.markdown(msg["content"])
+
+
+def _render_status_panel() -> None:
+    st.markdown("### Trip status")
+
+    trip_state = st.session_state.trip_state
+
+    locked_done, total = _progress(trip_state)
+    draft_done, _ = _draft_progress(trip_state)
+
+    # Progress bar counts only backend-locked items.
+    st.progress(locked_done / total)
+    st.caption(f"Locked: {locked_done}/{total} | Draft captured: {draft_done}/{total}")
+
+    _capture_geolocation_ui()
+
+    uc = st.session_state.user_context
+    if uc.get("now_iso"):
+        st.caption(f"Today (UTC): {uc['now_iso'][:10]}")
+    if uc.get("weather_summary"):
+        st.caption(f"Weather: {uc['weather_summary']}")
+    if uc.get("flight_summary"):
+        st.caption(f"Flights: {uc['flight_summary']}")
+
+    # Stepper-like visual (read-only) to reflect conversation-driven drafts.
+    st.markdown("")
+    step_cols = st.columns(len(TRIP_ITEMS))
+    for col, (key, meta) in zip(step_cols, TRIP_ITEMS.items()):
+        draft = trip_state[key].get("draft", "").strip()
+        locked = bool(trip_state[key].get("locked")) and bool(draft)
+        icon = "✅" if locked else ("📝" if draft else "⬜")
+        col.markdown(f"**{icon} {meta.label}**")
+
+    st.markdown("")
+    for key, meta in TRIP_ITEMS.items():
+        draft = trip_state[key].get("draft", "").strip()
+        locked = bool(trip_state[key].get("locked")) and bool(draft)
+
+        if locked:
+            label = f"✅ {meta.label}"
+            summary = draft
+            status_line = "Locked (backend confirmed)"
+        elif draft:
+            label = f"📝 {meta.label}"
+            summary = draft
+            status_line = "Draft (not locked yet)"
+        else:
+            label = f"⬜ {meta.label}"
+            summary = "Not started"
+            status_line = "Waiting for bot to capture this"
+
+        with st.expander(f"{label}: {summary}", expanded=False):
+            st.caption(status_line)
+            if draft:
+                st.markdown(f"**Current draft:** {draft}")
+            st.caption(f"Example: {meta.example}")
+
+    st.markdown("")
+    if locked_done == total:
+        try:
+            pdf_bytes = build_itinerary_pdf(
+                trip_state, st.session_state.user_context, st.session_state.messages
+            )
+            dest_name = (trip_state.get("destination") or {}).get("draft", "trip").strip()
+            safe_name = "".join(c if c.isalnum() or c in " -_" else "_" for c in dest_name).strip()
+            st.download_button(
+                label="📄 Download Itinerary PDF",
+                data=pdf_bytes,
+                file_name=f"{safe_name}_itinerary.pdf",
+                mime="application/pdf",
+                use_container_width=True,
+                type="primary",
+            )
+        except Exception as e:
+            st.error(f"PDF generation failed: {e}")
+
+    if st.button("Reset trip", type="secondary", use_container_width=True):
+        st.session_state.messages = [
+            {
+                "role": "assistant",
+                "content": "Hi! Tell me what kind of trip you want, and we’ll capture details step by step.",
+            }
+        ]
+        st.session_state.trip_state = {
+            "destination": {"draft": "", "locked": False},
+            "transportation": {"draft": "", "locked": False},
+            "accommodation": {"draft": "", "locked": False},
+            "sightseeing": {"draft": "", "locked": False},
+        }
+        st.rerun()
+
+
+def _show_setup_screen() -> None:
+    missing = []
+    if OpenAI is None:
+        missing.append("`openai` package not installed — run `pip install openai`")
+    if not os.getenv("OPENAI_API_KEY", "").strip():
+        missing.append("`OPENAI_API_KEY` is not set in `.env`")
+
+    if not missing:
+        return
+
+    st.error("### Setup required")
+    st.markdown("The app cannot start because the following are missing:")
+    for item in missing:
+        st.markdown(f"- {item}")
+    st.markdown("""
+**To fix:**
+1. Copy `.env.example` to `.env`
+2. Fill in your `OPENAI_API_KEY`
+3. Restart the app with `streamlit run app.py`
+""")
+    st.info("Optional: add `RAPIDAPI_API_KEY` for flight prices, `AVIATIONSTACK_API_KEY` as fallback.")
+    st.stop()
+
+
+def main() -> None:
+    st.set_page_config(page_title="AI Travel Recommender (UI)", layout="wide")
+    _show_setup_screen()
+    _init_state()
+    _update_now_context()
+
+    left, right = st.columns([3, 1], gap="large")
+
+    with left:
+        st.markdown("### AI Travel Recommender")
+        st.caption("Chat with OpenAI. Trip fields lock when you confirm them in conversation.")
+
+        _render_chat(st.session_state.messages)
+
+        if st.session_state.pop("_scroll_to_bottom", False):
+            import streamlit.components.v1 as components
+            components.html("""<script>
+            (function() {
+                function scroll() {
+                    try {
+                        var doc = window.parent.document;
+                        var msgs = doc.querySelectorAll('[data-testid="stChatMessage"]');
+                        if (msgs.length) msgs[msgs.length - 1].scrollIntoView({behavior: 'smooth', block: 'end'});
+                    } catch(e) {}
+                }
+                scroll(); setTimeout(scroll, 200);
+            })();
+            </script>""", height=0)
+
+        user_text = st.chat_input("Message")
+        if user_text:
+            # Guard against double-submit: skip if the last message is already
+            # this same user text with no assistant reply yet.
+            msgs = st.session_state.messages
+            if msgs and msgs[-1].get("role") == "user" and msgs[-1].get("content") == user_text:
+                st.stop()
+            st.session_state.messages.append({"role": "user", "content": user_text})
+            _maybe_parse_dates_from_text(user_text)
+
+            # Lightweight draft pre-fill from "key: value" messages (backend will override/lock).
+            updates = _extract_kv_updates(user_text)
+            _apply_updates(st.session_state.trip_state, updates)
+
+            # Fetch external context when enough info is known (best effort).
+            _maybe_refresh_weather()
+            _maybe_refresh_flights()
+
+            with st.chat_message("assistant"):
+                stream_box = st.empty()
+
+            try:
+                # #region agent log
+                _dbg_log(
+                    runId="pre-fix",
+                    hypothesisId="H5",
+                    location="app.py:main",
+                    message="User message received",
+                    data={
+                        "user_len": len(user_text),
+                        "kv_updates": list(updates.keys()),
+                        "trip_state_snapshot": {
+                            k: {
+                                "draft_len": len(st.session_state.trip_state[k].get("draft", "") or ""),
+                                "locked": bool(st.session_state.trip_state[k].get("locked")),
+                            }
+                            for k in TRIP_ITEMS.keys()
+                        },
+                    },
+                )
+                # #endregion agent log
+                reply, trip_updates = _call_llm(
+                    st.session_state.messages,
+                    st.session_state.trip_state,
+                    stream_placeholder=stream_box,
+                )
+                _apply_backend_lock(st.session_state.trip_state, trip_updates)
+                # #region agent log
+                _dbg_log(
+                    runId="pre-fix",
+                    hypothesisId="H6",
+                    location="app.py:main",
+                    message="After applying trip_updates",
+                    data={
+                        "destination": {
+                            "draft": st.session_state.trip_state.get("destination", {}).get("draft", ""),
+                            "locked": bool(st.session_state.trip_state.get("destination", {}).get("locked", False)),
+                        }
+                    },
+                )
+                # #endregion agent log
+            except Exception as e:
+                # #region agent log
+                _dbg_log(
+                    runId="pre-fix",
+                    hypothesisId="H2",
+                    location="app.py:main",
+                    message="Falling back to rule-based assistant (exception during LLM call)",
+                    data={
+                        "exc_type": type(e).__name__,
+                        "exc_tail": __import__("traceback").format_exc().splitlines()[-1][:220],
+                    },
+                )
+                # #endregion agent log
+                import traceback as _tb
+                msg = str(e)
+                etype = type(e).__name__
+                if "401" in msg or "invalid_api_key" in msg.lower() or "authentication" in msg.lower():
+                    reply = (
+                        "I couldn’t authenticate with the OpenAI API. "
+                        "Please confirm `OPENAI_API_KEY` is correct in `.env` and restart the app."
+                    )
+                elif "403" in msg or "PermissionDenied" in etype:
+                    reply = (
+                        "The OpenAI API returned a permissions error (HTTP 403). "
+                        "Please check your account permissions and billing, then restart the app."
+                    )
+                elif "429" in msg or "quota" in msg.lower() or "rate_limit" in msg.lower() or "RateLimitError" in etype:
+                    reply = (
+                        "The OpenAI API quota has been exceeded. "
+                        "Please top up your OpenAI account and try again."
+                    )
+                else:
+                    _dbg_log(
+                        runId="error",
+                        hypothesisId="error-boundary",
+                        location="app.py:main",
+                        message="Unhandled exception",
+                        data={"exc_type": etype, "traceback": _tb.format_exc()[-3000:]},
+                    )
+                    reply = (
+                        f"Something went wrong while contacting the AI (`{etype}: {msg[:120]}`). "
+                        "Please try again — if the problem persists, check `.debug.log` for the full traceback."
+                    )
+                stream_box.markdown(reply)
+
+            st.session_state.messages.append({"role": "assistant", "content": reply})
+            st.session_state._scroll_to_bottom = True
+            st.rerun()
+
+    with right:
+        import streamlit.components.v1 as components
+        components.html("""
+        <script>
+        (function() {
+            var doc = window.parent.document;
+            var win = window.parent;
+            var t, W = 0, R = 8;
+            function fix() {
+                try {
+                    // Streamlit 1.44+ uses data-testid="stColumn" (not "column")
+                    // and has no stHorizontalBlock wrapper
+                    var allCols = doc.querySelectorAll('[data-testid="stColumn"]');
+                    if (allCols.length < 2) return;
+                    // First two in document order are the outer left/right columns
+                    var leftCol = allCols[0];
+                    var rightCol = allCols[1];
+                    // Confirm they are siblings (same parent)
+                    if (leftCol.parentElement !== rightCol.parentElement) return;
+                    if (rightCol.style.position !== 'fixed') {
+                        var rr = rightCol.getBoundingClientRect();
+                        if (rr.width < 10) { clearTimeout(t); t = setTimeout(fix, 150); return; }
+                        W = rr.width;
+                        R = Math.max(win.innerWidth - rr.right, 8);
+                        var bg = win.getComputedStyle(doc.documentElement).getPropertyValue('--background-color').trim() || '#0e1117';
+                        rightCol.style.position = 'fixed';
+                        rightCol.style.top = '3.5rem';
+                        rightCol.style.right = R + 'px';
+                        rightCol.style.width = W + 'px';
+                        rightCol.style.maxHeight = 'calc(100vh - 4rem)';
+                        rightCol.style.overflowY = 'auto';
+                        rightCol.style.zIndex = '999';
+                        rightCol.style.backgroundColor = bg;
+                    }
+                    if (W > 0) leftCol.style.paddingRight = (W + 16) + 'px';
+                } catch(e) {}
+            }
+            fix();
+            new MutationObserver(function() { clearTimeout(t); t = setTimeout(fix, 30); })
+                .observe(doc.body, {childList: true, subtree: true});
+            win.addEventListener('resize', function() { W = 0; clearTimeout(t); t = setTimeout(fix, 80); });
+        })();
+        </script>
+        """, height=0)
+        _render_status_panel()
+
+
+if __name__ == "__main__":
+    main()

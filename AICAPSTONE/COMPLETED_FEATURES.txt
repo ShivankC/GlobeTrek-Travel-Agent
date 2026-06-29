@@ -1,0 +1,126 @@
+AI TRAVEL RECOMMENDER — COMPLETED FEATURES
+==========================================
+(For presentation reference)
+
+
+── EARLIER SESSION ────────────────────────────────────────────────
+
+1. FLIGHT API FIX
+   - Fixed two-phase LLM call loop so the model always produces structured JSON
+   - Added IATA code validation before every flight search
+   - Integrated Flight Fare Search (RapidAPI) for real prices + future dates
+   - AviationStack used as fallback when RapidAPI key is absent
+
+2. PDF ITINERARY DOWNLOAD
+   - "Download Itinerary PDF" button appears once all 4 trip fields are locked
+   - PDF has 5 sections: Trip Summary, Travel Dates, Weather, Flights, Agent Notes
+   - All text sanitized through latin-1 converter (fpdf2/Helvetica constraint)
+
+
+── THIS SESSION ───────────────────────────────────────────────────
+
+3. FIXED RIGHT SIDEBAR (pinned status panel)
+   - Status panel now stays fixed on screen while chat scrolls
+   - Used position:fixed via JS injection (components.html)
+   - Root cause of previous failure: Streamlit 1.46 renamed data-testid
+     from "column" to "stColumn" — old selectors returned null silently
+
+4. "SHARE MY LOCATION & TIME" BUTTON
+   - Renamed geolocation button from "Use my current location"
+   - Sets context_granted flag in user_context when location is shared
+   - System prompt updated to suppress "where are you?" questions when
+     context is already known
+   - Fixed async geolocation bug: get_geolocation() now persists across
+     renders via _geo_pending flag until browser responds
+
+5. SCROLL-TO-BOTTOM ON NEW MESSAGE
+   - After assistant replies, last chat message is scrolled into view
+   - Uses JS scrollIntoView on data-testid="stChatMessage"
+   - Only fires on new messages (session state flag), not every render
+
+6. ENVIRONMENT VALIDATION ON STARTUP
+   - Missing OPENAI_API_KEY or missing openai package now shows a clear
+     setup screen at boot instead of a mid-chat runtime error
+   - Setup screen lists what's missing and how to fix it
+
+7. ERROR BOUNDARY UI
+   - Raw Python tracebacks no longer appear in the chat bubble
+   - 401 → authentication error message
+   - 403 → permissions/billing message
+   - 429 → quota exceeded message  (new)
+   - Everything else → friendly one-liner; full traceback logged to .debug.log
+
+8. WEATHER TTL BUG FIX
+   - Weather cache now invalidates when destination changes, not just on
+     1-hour TTL expiry
+   - Fixes: switching from Tokyo to Paris within the hour no longer serves
+     Tokyo weather for Paris
+
+9. PDF SANITIZER — BROADER UNICODE COVERAGE
+   - Expanded _UNICODE_MAP: ¥ ₩ ₺ ₽ ฿ © ® ™ ± × ÷ → ← ✈ and more
+   - Added unidecode as fallback for Arabic, Hindi, CJK destination names
+     (e.g. "दिल्ली" → "dillii", "東京" → "Dong Jing")
+   - Fast path: direct latin-1 encode when no special chars present
+
+10. DATE PARSING — REGEX-FIRST WITH DATEPARSER FALLBACK
+    - New regex parser handles: 2025-06-15, June 15, June 15th,
+      15 June, 15th June 2025, next Friday
+    - Smart year resolution: past dates automatically roll to next year
+    - dateparser demoted to fallback with PREFER_DATES_FROM=future
+    - Prevents misparsing of "7 days" as "July 7"
+
+11. RATE LIMITING / DOUBLE-SUBMIT GUARD
+    - If same user message arrives twice before assistant replies,
+      second submission is silently dropped via st.stop()
+    - Protects against Streamlit mid-render reruns (e.g. geolocation
+      component firing during message processing)
+
+
+── CURRENT SESSION ────────────────────────────────────────────────
+
+12. STREAMING LLM RESPONSES (untested — no API credits)
+    - LLM reply streams token-by-token using stream=True on the Phase 2 call
+    - Custom parser extracts the "reply" value from the JSON stream in real time
+    - Cursor (▌) updates as text arrives; removed when streaming is complete
+    - stream_placeholder passed through _call_llm into the sidebar render box
+
+13. TRAVEL DATE PICKERS
+    - Departure and return date pickers added to the sidebar
+    - Pre-populated from regex-parsed dates in chat (existing _maybe_parse_dates_from_text)
+    - Changes written back to user_context["trip_dates"] immediately
+    - LLM receives trip_dates in user_context JSON and uses them for flight searches
+      and planning without asking the user again
+
+14. PROACTIVE TRAVEL AGENT BEHAVIOR (system prompt rewrite)
+    - AI now suggests trip durations when none is given (e.g. "5 days for highlights,
+      7-10 for day trips like Nikko")
+    - Sketches a rough day-by-day shape in chat to help user visualise the trip
+    - Proactively searches flights and suggests accommodation areas
+
+15. OPTIONAL BUDGET FIELD
+    - AI asks once whether the user wants to track a budget, after destination is locked
+    - budget_opt_in flag stored in user_context (None=not asked, True=yes, False=no)
+    - If opted in, a 5th "Budget" field appears dynamically in the sidebar stepper
+    - Budget participates in locking like the other 4 fields
+    - LLM response schema extended with budget_opt_in (nullable boolean) and
+      budget entry in trip_updates
+
+16. DAY-BY-DAY ITINERARY GENERATION
+    - "✨ Generate Itinerary" button appears in sidebar when all 4 core fields are locked
+    - Separate LLM call (_generate_itinerary) with focused prompt and strict JSON schema
+    - Trip length calculated from departure/return dates; falls back to destination text
+      (e.g. "Tokyo 7 days") or defaults to 5
+    - Day dates back-filled from departure date if LLM omits them
+    - Button label switches to "🔄 Regenerate Itinerary" once itinerary exists
+    - Quota/API errors caught and shown as inline error, not a crash
+
+17. GRAPHICAL DAY CARDS
+    - Itinerary renders as styled HTML cards below the chat area
+    - Each card: day number + date badge, bold title, activity bullet list, italic tip line
+    - 2-column grid for trips > 3 days; single column for shorter trips
+    - CSS injected once via st.markdown (no extra libraries required)
+
+18. PDF — ITINERARY + BUDGET SECTIONS
+    - build_itinerary_pdf now accepts optional itinerary list as 4th argument
+    - Day-by-Day Itinerary section appended after Travel Agent Notes (if generated)
+    - Optional budget row added to Trip Summary section (if budget field is present)
